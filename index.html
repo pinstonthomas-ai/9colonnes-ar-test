@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>9colonnes · test d'ancrage</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #1e1a22;
+      font-family: -apple-system, system-ui, sans-serif;
+      color: #fff;
+    }
+    #camerafeed {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+    /* Cadre de visée aux proportions de la plaque (30 x 15 cm, soit 2:1) */
+    #cadre {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      border: 2px solid #dcc9a6;
+      box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.35);
+      border-radius: 4px;
+      pointer-events: none;
+      display: none;
+    }
+    #ui {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      text-align: center;
+    }
+    #consigne {
+      margin: 0;
+      font-size: 16px;
+      line-height: 1.4;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+    }
+    #statut {
+      margin: 0;
+      font-size: 12px;
+      opacity: 0.8;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+    }
+    button {
+      font-size: 17px;
+      padding: 14px 28px;
+      border: none;
+      border-radius: 999px;
+      background: #dcc9a6;
+      color: #1e1a22;
+      font-weight: 600;
+    }
+    button[hidden] { display: none; }
+  </style>
+
+  <!-- three.js (version avec variable globale THREE, attendue par le moteur 8th Wall) -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+  <!-- Moteur 8th Wall (binaire gratuit, avec le suivi SLAM) -->
+  <script async src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js"
+          crossorigin="anonymous" data-preload-chunks="slam"></script>
+</head>
+<body>
+  <canvas id="camerafeed"></canvas>
+  <div id="cadre"></div>
+
+  <div id="ui">
+    <p id="consigne">Test d'ancrage d'une plaque 30 × 15 cm.</p>
+    <button id="btnDemarrer">Démarrer la caméra</button>
+    <button id="btnAncrer" hidden>Ancrer la plaque</button>
+    <button id="btnRecadrer" hidden>Recadrer</button>
+    <p id="statut"></p>
+  </div>
+
+  <script>
+    // ---------- Réglages ----------
+    const LARGEUR_PLAQUE = 0.30;   // mètres
+    const HAUTEUR_PLAQUE = 0.15;   // mètres
+    const LARGEUR_PATRON = 0.28;   // zone tissée du patron PDF
+    const ECART_GUIDES = 0.1036;   // écart entre les deux guides bleus du patron
+    const HAUTEUR_TELEPHONE = 1.4; // hauteur supposée du téléphone (mode d'échelle « responsive »)
+
+    // Mode d'échelle : ajouter ?echelle=absolue à l'adresse pour comparer
+    const parametres = new URLSearchParams(location.search);
+    const modeEchelle = parametres.get('echelle') === 'absolue' ? 'absolute' : 'responsive';
+
+    const canvas = document.getElementById('camerafeed');
+    const cadre = document.getElementById('cadre');
+    const consigne = document.getElementById('consigne');
+    const statut = document.getElementById('statut');
+    const btnDemarrer = document.getElementById('btnDemarrer');
+    const btnAncrer = document.getElementById('btnAncrer');
+    const btnRecadrer = document.getElementById('btnRecadrer');
+
+    let scene = null;
+    let camera = null;
+    let plaque = null;
+
+    // ---------- Mise en page ----------
+
+    function dimensionnerCanvas() {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(window.innerWidth * ratio);
+      canvas.height = Math.round(window.innerHeight * ratio);
+    }
+
+    function dimensionnerCadre() {
+      // 86 % de la largeur de l'écran, sans dépasser 70 % de la hauteur
+      let largeur = window.innerWidth * 0.86;
+      const hauteurMax = window.innerHeight * 0.70;
+      if (largeur / 2 > hauteurMax) largeur = hauteurMax * 2;
+      cadre.style.width = largeur + 'px';
+      cadre.style.height = (largeur / 2) + 'px';
+    }
+
+    window.addEventListener('resize', () => {
+      dimensionnerCanvas();
+      dimensionnerCadre();
+    });
+
+    function afficherStatut(texte) {
+      statut.textContent = texte;
+    }
+
+    // ---------- La plaque virtuelle ----------
+
+    function ligne(points, couleur) {
+      const geometrie = new THREE.BufferGeometry().setFromPoints(
+        points.map(p => new THREE.Vector3(p[0], p[1], 0.001))
+      );
+      return new THREE.Line(geometrie, new THREE.LineBasicMaterial({ color: couleur }));
+    }
+
+    function creerPlaque() {
+      const groupe = new THREE.Group();
+      const l = LARGEUR_PLAQUE / 2;
+      const h = HAUTEUR_PLAQUE / 2;
+
+      // Fond semi transparent aux dimensions de la plaque
+      const fond = new THREE.Mesh(
+        new THREE.PlaneGeometry(LARGEUR_PLAQUE, HAUTEUR_PLAQUE),
+        new THREE.MeshBasicMaterial({
+          color: 0xf05a24,
+          transparent: true,
+          opacity: 0.25,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        })
+      );
+      groupe.add(fond);
+
+      // Contour de la plaque
+      groupe.add(ligne([[-l, -h], [l, -h], [l, h], [-l, h], [-l, -h]], 0xffffff));
+
+      // Axe central et guides du patron (28 cm de large)
+      const p = LARGEUR_PATRON / 2;
+      const g = ECART_GUIDES / 2;
+      groupe.add(ligne([[-p, 0], [p, 0]], 0x20a9e8));
+      groupe.add(ligne([[-p, g], [p, g]], 0x20a9e8));
+      groupe.add(ligne([[-p, -g], [p, -g]], 0x20a9e8));
+
+      // Petits cubes aux coins, en relief, pour juger de l'accroche en bougeant
+      const materiauCoin = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      [[-l, -h], [l, -h], [l, h], [-l, h]].forEach(([x, y]) => {
+        const coin = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.012, 0.012), materiauCoin);
+        coin.position.set(x, y, 0.006);
+        groupe.add(coin);
+      });
+
+      return groupe;
+    }
+
+    // ---------- Ancrage ----------
+
+    function ancrer() {
+      if (!camera || !scene) return;
+
+      camera.updateMatrixWorld(true);
+
+      // Distance de la plaque : la plaque (30 cm) occupe exactement la largeur du cadre.
+      // En coordonnées normalisées, la demi largeur du cadre vaut largeurCadre / largeurEcran.
+      const p00 = camera.projectionMatrix.elements[0];
+      const fraction = cadre.getBoundingClientRect().width / window.innerWidth;
+      const distance = (LARGEUR_PLAQUE / 2) * p00 / fraction;
+
+      if (plaque) scene.remove(plaque);
+      plaque = creerPlaque();
+
+      // Plaque centrée devant la caméra, face à elle
+      plaque.position.copy(camera.localToWorld(new THREE.Vector3(0, 0, -distance)));
+      plaque.quaternion.copy(camera.getWorldQuaternion(new THREE.Quaternion()));
+      scene.add(plaque);
+
+      cadre.style.display = 'none';
+      btnAncrer.hidden = true;
+      btnRecadrer.hidden = false;
+      consigne.textContent = 'Plaque ancrée. Bouge librement : tourne, incline, approche, recule, décale toi.';
+      afficherStatut('Distance estimée : ' + Math.round(distance * 100) + ' cm · échelle ' + modeEchelle);
+    }
+
+    function recadrer() {
+      if (plaque && scene) scene.remove(plaque);
+      plaque = null;
+      cadre.style.display = 'block';
+      btnRecadrer.hidden = true;
+      btnAncrer.hidden = false;
+      consigne.textContent = 'Cadre la plaque au ras du rectangle, bien de face, puis appuie sur « Ancrer ».';
+    }
+
+    // ---------- Modules du moteur 8th Wall ----------
+
+    const moduleScene = {
+      name: 'scene9colonnes',
+      onStart: () => {
+        const xr = XR8.Threejs.xrScene();
+        scene = xr.scene;
+        camera = xr.camera;
+
+        camera.position.set(0, HAUTEUR_TELEPHONE, 0);
+        XR8.XrController.updateCameraProjectionMatrix({
+          origin: camera.position,
+          facing: camera.quaternion
+        });
+
+        dimensionnerCadre();
+        cadre.style.display = 'block';
+        btnAncrer.hidden = false;
+        consigne.textContent = 'Cadre la plaque au ras du rectangle, bien de face, puis appuie sur « Ancrer ».';
+      },
+      onCameraStatusChange: ({ status }) => {
+        if (status === 'requesting') afficherStatut('Autorisation de la caméra…');
+        if (status === 'failed') afficherStatut('Accès à la caméra refusé ou impossible.');
+      },
+      onException: (erreur) => {
+        afficherStatut('Erreur : ' + (erreur && erreur.message ? erreur.message : erreur));
+      },
+      listeners: [{
+        event: 'reality.trackingstatus',
+        process: ({ detail }) => {
+          if (!plaque) {
+            afficherStatut('Suivi : ' + detail.status + (detail.reason ? ' (' + detail.reason + ')' : '') + ' · échelle ' + modeEchelle);
+          }
+        }
+      }]
+    };
+
+    function lancerMoteur() {
+      XR8.XrController.configure({ scale: modeEchelle });
+
+      XR8.addCameraPipelineModules([
+        XR8.GlTextureRenderer.pipelineModule(), // image de la caméra
+        XR8.Threejs.pipelineModule(),           // scène three.js
+        XR8.XrController.pipelineModule(),      // suivi SLAM
+        moduleScene
+      ]);
+
+      dimensionnerCanvas();
+      XR8.run({ canvas, allowedDevices: XR8.XrConfig.device().ANY });
+    }
+
+    async function demarrer() {
+      btnDemarrer.hidden = true;
+      consigne.textContent = 'Démarrage…';
+
+      // Sur iPhone, l'accès aux capteurs de mouvement doit être demandé après un appui.
+      try {
+        if (window.DeviceMotionEvent && typeof DeviceMotionEvent.requestPermission === 'function') {
+          await DeviceMotionEvent.requestPermission();
+        }
+        if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function') {
+          await DeviceOrientationEvent.requestPermission();
+        }
+      } catch (e) {
+        afficherStatut('Capteurs de mouvement non autorisés.');
+      }
+
+      if (window.XR8) {
+        lancerMoteur();
+      } else {
+        afficherStatut('Chargement du moteur…');
+        window.addEventListener('xrloaded', lancerMoteur, { once: true });
+        setTimeout(() => {
+          if (!window.XR8) afficherStatut('Le moteur 8th Wall ne s\'est pas chargé. Vérifie la connexion.');
+        }, 20000);
+      }
+    }
+
+    btnDemarrer.addEventListener('click', demarrer);
+    btnAncrer.addEventListener('click', ancrer);
+    btnRecadrer.addEventListener('click', recadrer);
+  </script>
+</body>
+</html>
