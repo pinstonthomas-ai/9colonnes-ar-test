@@ -15,9 +15,10 @@
     }
     #camerafeed {
       position: fixed;
-      inset: 0;
-      width: 100vw;
-      height: 100vh;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
       display: block;
     }
     /* Cadre de visée aux proportions de la plaque (30 x 15 cm, soit 2:1) */
@@ -109,13 +110,15 @@
     let scene = null;
     let camera = null;
     let plaque = null;
+    let ancree = false;
 
     // ---------- Mise en page ----------
 
     function dimensionnerCanvas() {
       const ratio = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(window.innerWidth * ratio);
-      canvas.height = Math.round(window.innerHeight * ratio);
+      const zone = canvas.getBoundingClientRect();
+      canvas.width = Math.round(zone.width * ratio);
+      canvas.height = Math.round(zone.height * ratio);
     }
 
     function dimensionnerCadre() {
@@ -186,35 +189,70 @@
 
     // ---------- Ancrage ----------
 
-    function ancrer() {
-      if (!camera || !scene) return;
+    // Point du cadre (en pixels écran) vers direction dans le repère de la caméra
+    function directionCamera(xEcran, yEcran) {
+      const zone = canvas.getBoundingClientRect();
+      const ndcX = ((xEcran - zone.left) / zone.width) * 2 - 1;
+      const ndcY = -(((yEcran - zone.top) / zone.height) * 2 - 1);
+      // Point sur le plan proche puis lointain, dans le repère caméra
+      const inverse = camera.projectionMatrix.clone().invert();
+      const proche = new THREE.Vector3(ndcX, ndcY, -1).applyMatrix4(inverse);
+      const loin = new THREE.Vector3(ndcX, ndcY, 1).applyMatrix4(inverse);
+      return loin.sub(proche).normalize();
+    }
 
+    // Calcule la position et l'orientation de la plaque à partir du cadre affiché
+    function calculerPose() {
       camera.updateMatrixWorld(true);
+      const r = cadre.getBoundingClientRect();
+      const yMilieu = r.top + r.height / 2;
 
-      // Distance de la plaque : la plaque (30 cm) occupe exactement la largeur du cadre.
-      // En coordonnées normalisées, la demi largeur du cadre vaut largeurCadre / largeurEcran.
-      const p00 = camera.projectionMatrix.elements[0];
-      const fraction = cadre.getBoundingClientRect().width / window.innerWidth;
-      const distance = (LARGEUR_PLAQUE / 2) * p00 / fraction;
+      const gauche = directionCamera(r.left, yMilieu);
+      const droite = directionCamera(r.right, yMilieu);
+      const centre = directionCamera(r.left + r.width / 2, yMilieu);
 
-      if (plaque) scene.remove(plaque);
+      // À la profondeur d (axe -Z de la caméra), l'écart horizontal entre les deux rayons
+      // vaut d * (xD / -zD - xG / -zG). On cherche d pour que cet écart fasse 30 cm.
+      const ecartParMetre = droite.x / -droite.z - gauche.x / -gauche.z;
+      const profondeur = LARGEUR_PLAQUE / ecartParMetre;
+
+      const pointCamera = centre.clone().multiplyScalar(profondeur / -centre.z);
+      return {
+        position: camera.localToWorld(pointCamera),
+        orientation: camera.getWorldQuaternion(new THREE.Quaternion()),
+        distance: pointCamera.length()
+      };
+    }
+
+    function poserPlaque() {
+      const pose = calculerPose();
+      plaque.position.copy(pose.position);
+      plaque.quaternion.copy(pose.orientation);
+      return pose;
+    }
+
+    // Avant l'ancrage, la plaque virtuelle suit la caméra : elle doit coïncider avec le cadre.
+    function afficherApercu() {
+      if (plaque && scene) scene.remove(plaque);
       plaque = creerPlaque();
-
-      // Plaque centrée devant la caméra, face à elle
-      plaque.position.copy(camera.localToWorld(new THREE.Vector3(0, 0, -distance)));
-      plaque.quaternion.copy(camera.getWorldQuaternion(new THREE.Quaternion()));
       scene.add(plaque);
+      ancree = false;
+    }
+
+    function ancrer() {
+      if (!camera || !scene || !plaque) return;
+      const pose = poserPlaque();
+      ancree = true;
 
       cadre.style.display = 'none';
       btnAncrer.hidden = true;
       btnRecadrer.hidden = false;
       consigne.textContent = 'Plaque ancrée. Bouge librement : tourne, incline, approche, recule, décale toi.';
-      afficherStatut('Distance estimée : ' + Math.round(distance * 100) + ' cm · échelle ' + modeEchelle);
+      afficherStatut('Distance estimée : ' + Math.round(pose.distance * 100) + ' cm · échelle ' + modeEchelle);
     }
 
     function recadrer() {
-      if (plaque && scene) scene.remove(plaque);
-      plaque = null;
+      afficherApercu();
       cadre.style.display = 'block';
       btnRecadrer.hidden = true;
       btnAncrer.hidden = false;
@@ -238,8 +276,12 @@
 
         dimensionnerCadre();
         cadre.style.display = 'block';
+        afficherApercu();
         btnAncrer.hidden = false;
         consigne.textContent = 'Cadre la plaque au ras du rectangle, bien de face, puis appuie sur « Ancrer ».';
+      },
+      onUpdate: () => {
+        if (plaque && !ancree) poserPlaque();
       },
       onCameraStatusChange: ({ status }) => {
         if (status === 'requesting') afficherStatut('Autorisation de la caméra…');
@@ -251,7 +293,7 @@
       listeners: [{
         event: 'reality.trackingstatus',
         process: ({ detail }) => {
-          if (!plaque) {
+          if (!ancree) {
             afficherStatut('Suivi : ' + detail.status + (detail.reason ? ' (' + detail.reason + ')' : '') + ' · échelle ' + modeEchelle);
           }
         }
