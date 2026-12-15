@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>9colonnes · test de détection</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #1e1a22;
+      font-family: -apple-system, system-ui, sans-serif;
+      color: #fff;
+    }
+    video, #calque {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+    }
+    video { object-fit: cover; }
+    #bords {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      width: 120px;
+      border: 1px solid #dcc9a6;
+      display: none;
+    }
+    #ui {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      text-align: center;
+      background: linear-gradient(transparent, rgba(0, 0, 0, 0.55));
+    }
+    #consigne { margin: 0; font-size: 16px; line-height: 1.4; }
+    #mesures { margin: 0; font-size: 12px; opacity: 0.85; font-variant-numeric: tabular-nums; }
+    button {
+      font-size: 17px;
+      padding: 14px 28px;
+      border: none;
+      border-radius: 999px;
+      background: #dcc9a6;
+      color: #1e1a22;
+      font-weight: 600;
+    }
+    button:disabled { opacity: 0.5; }
+    button[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="calque"></canvas>
+  <canvas id="bords"></canvas>
+
+  <div id="ui">
+    <p id="consigne">Test de détection d'une plaque 30 × 15 cm.</p>
+    <button id="btnDemarrer" disabled>Chargement d'OpenCV…</button>
+    <p id="mesures"></p>
+  </div>
+
+  <script>
+    // ---------- Réglages ----------
+    const LARGEUR_ANALYSE = 360;          // largeur de l'image analysée, en pixels
+    const SURFACE_MIN = 0.015;            // surface minimale de la plaque : 1,5 % de l'image
+    const RAPPORT_MIN = 1.5;              // proportions acceptées (2:1 vu en perspective)
+    const RAPPORT_MAX = 2.7;
+    const LISSAGE = 0.5;                  // 0 = aucun lissage, proche de 1 = très lissé
+
+    const parametres = new URLSearchParams(location.search);
+    const modeDebug = parametres.get('debug') === '1';
+    const seuilBas = Number(parametres.get('seuil')) || 50;
+
+    const video = document.getElementById('video');
+    const calque = document.getElementById('calque');
+    const ctxCalque = calque.getContext('2d');
+    const bords = document.getElementById('bords');
+    const consigne = document.getElementById('consigne');
+    const mesures = document.getElementById('mesures');
+    const btnDemarrer = document.getElementById('btnDemarrer');
+
+    const analyse = document.createElement('canvas');
+    const ctxAnalyse = analyse.getContext('2d', { willReadFrequently: true });
+
+    let coinsLisses = null;
+    const historique = [];             // 1 = plaque trouvée, 0 = non, sur les 60 dernières images
+    let imagesCompteur = 0;
+    let debutSeconde = performance.now();
+    let imagesParSeconde = 0;
+    let dureeCalcul = 0;
+    let dernierRapport = 0;
+
+    // ---------- Chargement d'OpenCV ----------
+
+    function opencvPret() {
+      btnDemarrer.disabled = false;
+      btnDemarrer.textContent = 'Démarrer la caméra';
+    }
+
+    function opencvCharge() {
+      if (typeof cv === 'undefined') return;
+      if (cv instanceof Promise) {
+        cv.then(module => { window.cv = module; opencvPret(); });
+      } else if (cv.Mat) {
+        opencvPret();
+      } else {
+        cv.onRuntimeInitialized = opencvPret;
+      }
+    }
+
+    // ---------- Caméra ----------
+
+    async function demarrer() {
+      btnDemarrer.hidden = true;
+      consigne.textContent = 'Ouverture de la caméra…';
+      try {
+        const flux = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = flux;
+        await video.play();
+      } catch (e) {
+        consigne.textContent = 'Impossible d\'ouvrir la caméra : ' + e.message;
+        return;
+      }
+
+      const rapport = video.videoHeight / video.videoWidth;
+      analyse.width = LARGEUR_ANALYSE;
+      analyse.height = Math.round(LARGEUR_ANALYSE * rapport);
+      if (modeDebug) bords.style.display = 'block';
+
+      dimensionnerCalque();
+      consigne.textContent = 'Vise la plaque. Son contour doit apparaître en surbrillance.';
+      requestAnimationFrame(boucle);
+    }
+
+    function dimensionnerCalque() {
+      const ratio = Math.min(window.devicePixelRatio || 1, 2);
+      calque.width = Math.round(window.innerWidth * ratio);
+      calque.height = Math.round(window.innerHeight * ratio);
+    }
+    window.addEventListener('resize', dimensionnerCalque);
+
+    // Conversion d'un point de l'image analysée vers l'écran (la vidéo est affichée en « cover »)
+    function versEcran(p) {
+      const ratio = calque.width / window.innerWidth;
+      const largeurEcran = window.innerWidth;
+      const hauteurEcran = window.innerHeight;
+      const echelleVideo = Math.max(largeurEcran / video.videoWidth, hauteurEcran / video.videoHeight);
+      const decalageX = (largeurEcran - video.videoWidth * echelleVideo) / 2;
+      const decalageY = (hauteurEcran - video.videoHeight * echelleVideo) / 2;
+      const facteur = video.videoWidth / analyse.width;
+      return {
+        x: (p.x * facteur * echelleVideo + decalageX) * ratio,
+        y: (p.y * facteur * echelleVideo + decalageY) * ratio
+      };
+    }
+
+    // ---------- Détection ----------
+
+    function distance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    // Range les 4 coins : haut gauche, haut droit, bas droit, bas gauche
+    function ordonnerCoins(points) {
+      const somme = points.map(p => p.x + p.y);
+      const diff = points.map(p => p.x - p.y);
+      return [
+        points[somme.indexOf(Math.min(...somme))],
+        points[diff.indexOf(Math.max(...diff))],
+        points[somme.indexOf(Math.max(...somme))],
+        points[diff.indexOf(Math.min(...diff))]
+      ];
+    }
+
+    function detecter() {
+      ctxAnalyse.drawImage(video, 0, 0, analyse.width, analyse.height);
+
+      const image = cv.imread(analyse);
+      const gris = new cv.Mat();
+      const contours = new cv.MatVector();
+      const hierarchie = new cv.Mat();
+      let meilleur = null;
+
+      try {
+        cv.cvtColor(image, gris, cv.COLOR_RGBA2GRAY);
+        cv.GaussianBlur(gris, gris, new cv.Size(5, 5), 0);
+        cv.Canny(gris, gris, seuilBas, seuilBas * 3);
+        const noyau = cv.Mat.ones(3, 3, cv.CV_8U);
+        cv.dilate(gris, gris, noyau);
+        noyau.delete();
+
+        if (modeDebug) cv.imshow(bords, gris);
+
+        cv.findContours(gris, contours, hierarchie, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+
+        const surfaceImage = analyse.width * analyse.height;
+        const marge = 3;
+
+        for (let i = 0; i < contours.size(); i++) {
+          const contour = contours.get(i);
+          const surface = cv.contourArea(contour);
+          if (surface < surfaceImage * SURFACE_MIN) { contour.delete(); continue; }
+
+          const approx = new cv.Mat();
+          cv.approxPolyDP(contour, approx, 0.02 * cv.arcLength(contour, true), true);
+
+          if (approx.rows === 4 && cv.isContourConvex(approx)) {
+            const points = [];
+            for (let j = 0; j < 4; j++) {
+              points.push({ x: approx.data32S[j * 2], y: approx.data32S[j * 2 + 1] });
+            }
+
+            // On écarte les quadrilatères coupés par le bord de l'image
+            const touche = points.some(p =>
+              p.x <= marge || p.y <= marge || p.x >= analyse.width - marge || p.y >= analyse.height - marge);
+
+            if (!touche) {
+              const [hg, hd, bd, bg] = ordonnerCoins(points);
+              const longueurs = distance(hg, hd) + distance(bg, bd);
+              const hauteurs = distance(hg, bg) + distance(hd, bd);
+              let rapport = longueurs / hauteurs;
+              if (rapport < 1) rapport = 1 / rapport;
+
+              if (rapport >= RAPPORT_MIN && rapport <= RAPPORT_MAX) {
+                if (!meilleur || surface > meilleur.surface) {
+                  meilleur = { coins: [hg, hd, bd, bg], surface, rapport };
+                }
+              }
+            }
+          }
+          approx.delete();
+          contour.delete();
+        }
+      } finally {
+        image.delete();
+        gris.delete();
+        contours.delete();
+        hierarchie.delete();
+      }
+
+      return meilleur;
+    }
+
+    // ---------- Affichage ----------
+
+    function lisser(coins) {
+      if (!coinsLisses) return coins.map(c => ({ ...c }));
+      // Si la plaque a beaucoup bougé, on ne lisse pas (évite l'effet de traîne)
+      const ecart = coins.reduce((s, c, i) => s + distance(c, coinsLisses[i]), 0) / 4;
+      if (ecart > analyse.width * 0.08) return coins.map(c => ({ ...c }));
+      return coins.map((c, i) => ({
+        x: coinsLisses[i].x * LISSAGE + c.x * (1 - LISSAGE),
+        y: coinsLisses[i].y * LISSAGE + c.y * (1 - LISSAGE)
+      }));
+    }
+
+    function dessiner(coins) {
+      ctxCalque.clearRect(0, 0, calque.width, calque.height);
+      if (!coins) return;
+
+      const ratio = calque.width / window.innerWidth;
+      const ecran = coins.map(versEcran);
+
+      ctxCalque.beginPath();
+      ecran.forEach((p, i) => (i === 0 ? ctxCalque.moveTo(p.x, p.y) : ctxCalque.lineTo(p.x, p.y)));
+      ctxCalque.closePath();
+      ctxCalque.fillStyle = 'rgba(32, 169, 232, 0.25)';
+      ctxCalque.fill();
+      ctxCalque.lineWidth = 3 * ratio;
+      ctxCalque.strokeStyle = '#20a9e8';
+      ctxCalque.stroke();
+
+      ecran.forEach((p, i) => {
+        ctxCalque.beginPath();
+        ctxCalque.arc(p.x, p.y, 7 * ratio, 0, Math.PI * 2);
+        ctxCalque.fillStyle = i === 0 ? '#f05a24' : '#ffffff';
+        ctxCalque.fill();
+      });
+    }
+
+    function boucle() {
+      const debut = performance.now();
+      const resultat = detecter();
+      dureeCalcul = performance.now() - debut;
+
+      if (resultat) {
+        coinsLisses = lisser(resultat.coins);
+        dernierRapport = resultat.rapport;
+      } else {
+        coinsLisses = null;
+      }
+      dessiner(coinsLisses);
+
+      historique.push(resultat ? 1 : 0);
+      if (historique.length > 60) historique.shift();
+
+      imagesCompteur++;
+      const maintenant = performance.now();
+      if (maintenant - debutSeconde >= 1000) {
+        imagesParSeconde = imagesCompteur;
+        imagesCompteur = 0;
+        debutSeconde = maintenant;
+      }
+
+      const taux = Math.round(historique.reduce((a, b) => a + b, 0) / historique.length * 100);
+      mesures.textContent =
+        'Détection : ' + taux + ' %  ·  ' + imagesParSeconde + ' images/s  ·  calcul ' +
+        Math.round(dureeCalcul) + ' ms' + (resultat ? '  ·  proportions ' + dernierRapport.toFixed(2) : '');
+
+      requestAnimationFrame(boucle);
+    }
+
+    btnDemarrer.addEventListener('click', demarrer);
+  </script>
+  <!-- OpenCV.js (environ 10 Mo, chargé une seule fois puis mis en cache) -->
+  <script async src="https://docs.opencv.org/4.10.0/opencv.js" onload="opencvCharge()"></script>
+</body>
+</html>
