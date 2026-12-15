@@ -172,6 +172,8 @@
 
     // ---------- Détection ----------
 
+
+    // DEBUT COEUR
     function distance(a, b) {
       return Math.hypot(a.x - b.x, a.y - b.y);
     }
@@ -206,12 +208,13 @@
       for (const tolerance of [0.01, 0.02, 0.03, 0.05, 0.08]) {
         const approx = new cv.Mat();
         cv.approxPolyDP(enveloppe, approx, tolerance * perimetre, true);
-        if (approx.rows === 4) {
+        const nombreCoins = approx.rows;
+        if (nombreCoins === 4) {
           points = [];
           for (let j = 0; j < 4; j++) points.push({ x: approx.data32S[j * 2], y: approx.data32S[j * 2 + 1] });
         }
         approx.delete();
-        if (points || approx.rows < 4) break;
+        if (points || nombreCoins < 4) break;
       }
       enveloppe.delete();
       return points;
@@ -252,6 +255,36 @@
       return { coins: [hg, hd, bd, bg], surface: surfaceQuad, rapport, score };
     }
 
+    // Second essai sur une grande forme qui n'est pas un rectangle propre :
+    // on « rogne » ses excroissances (ombre, objet collé, bord de l'image) puis on réévalue.
+    function evaluerApresNettoyage(binaire, contours, index, surface, surfaceImage) {
+      const masque = cv.Mat.zeros(binaire.rows, binaire.cols, cv.CV_8U);
+      const sousContours = new cv.MatVector();
+      const hierarchie = new cv.Mat();
+      let taille = Math.round(Math.sqrt(surface) * 0.2);
+      if (taille % 2 === 0) taille++;
+      taille = Math.max(9, taille);
+      const noyau = cv.Mat.ones(taille, taille, cv.CV_8U);
+      let meilleur = null;
+      try {
+        cv.drawContours(masque, contours, index, new cv.Scalar(255), -1);
+        cv.morphologyEx(masque, masque, cv.MORPH_OPEN, noyau);
+        cv.findContours(masque, sousContours, hierarchie, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+        for (let i = 0; i < sousContours.size(); i++) {
+          const contour = sousContours.get(i);
+          const candidat = evaluer(contour, surfaceImage);
+          if (candidat && (!meilleur || candidat.score > meilleur.score)) meilleur = candidat;
+          contour.delete();
+        }
+      } finally {
+        masque.delete();
+        sousContours.delete();
+        hierarchie.delete();
+        noyau.delete();
+      }
+      return meilleur;
+    }
+
     // Parcourt les contours d'une image binaire et garde le meilleur candidat
     function chercher(binaire, mode, methode, meilleur, surfaceImage) {
       const contours = new cv.MatVector();
@@ -259,7 +292,13 @@
       cv.findContours(binaire, contours, hierarchie, mode, cv.CHAIN_APPROX_SIMPLE);
       for (let i = 0; i < contours.size(); i++) {
         const contour = contours.get(i);
-        const candidat = evaluer(contour, surfaceImage);
+        let candidat = evaluer(contour, surfaceImage);
+        if (!candidat && mode === cv.RETR_EXTERNAL) {
+          const surface = cv.contourArea(contour);
+          if (surface >= surfaceImage * SURFACE_MIN) {
+            candidat = evaluerApresNettoyage(binaire, contours, i, surface, surfaceImage);
+          }
+        }
         if (candidat && (!meilleur || candidat.score > meilleur.score)) {
           candidat.methode = methode;
           meilleur = candidat;
@@ -273,14 +312,18 @@
 
     function detecter() {
       ctxAnalyse.drawImage(video, 0, 0, analyse.width, analyse.height);
+      return detecterImage(cv.imread(analyse));
+    }
 
-      const image = cv.imread(analyse);
+    // L'image passée est supprimée à la fin du traitement
+    function detecterImage(image) {
       const rgb = new cv.Mat();
       const gris = new cv.Mat();
       const travail = new cv.Mat();
       const hsv = new cv.Mat();
       const canaux = new cv.MatVector();
       const noyau = cv.Mat.ones(3, 3, cv.CV_8U);
+      const noyauLarge = cv.Mat.ones(7, 7, cv.CV_8U);
       const surfaceImage = analyse.width * analyse.height;
       let meilleur = null;
 
@@ -301,6 +344,7 @@
         const saturation = canaux.get(1);
         cv.GaussianBlur(saturation, saturation, new cv.Size(5, 5), 0);
         cv.threshold(saturation, travail, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        cv.morphologyEx(travail, travail, cv.MORPH_OPEN, noyauLarge);
         cv.morphologyEx(travail, travail, cv.MORPH_CLOSE, noyau);
         if (modeDebug && vueDebug === 'couleur') cv.imshow(bords, travail);
         meilleur = chercher(travail, cv.RETR_EXTERNAL, 'couleur', meilleur, surfaceImage);
@@ -308,6 +352,7 @@
 
         // Méthode 3 : la luminosité (plaque plus claire ou plus sombre que le mur)
         cv.threshold(gris, travail, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        cv.morphologyEx(travail, travail, cv.MORPH_OPEN, noyauLarge);
         if (modeDebug && vueDebug === 'lumiere') cv.imshow(bords, travail);
         meilleur = chercher(travail, cv.RETR_EXTERNAL, 'lumière', meilleur, surfaceImage);
         cv.bitwise_not(travail, travail);
@@ -320,10 +365,13 @@
         hsv.delete();
         canaux.delete();
         noyau.delete();
+        noyauLarge.delete();
       }
 
       return meilleur;
     }
+
+    // FIN COEUR
 
     // ---------- Affichage ----------
 
@@ -364,7 +412,12 @@
 
     function boucle() {
       const debut = performance.now();
-      const resultat = detecter();
+      let resultat = null;
+      try {
+        resultat = detecter();
+      } catch (e) {
+        consigne.textContent = 'Erreur : ' + (e && e.message ? e.message : e);
+      }
       dureeCalcul = performance.now() - debut;
 
       if (resultat) {
