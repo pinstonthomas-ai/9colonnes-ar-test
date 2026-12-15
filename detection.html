@@ -72,13 +72,15 @@
     // ---------- Réglages ----------
     const LARGEUR_ANALYSE = 360;          // largeur de l'image analysée, en pixels
     const SURFACE_MIN = 0.015;            // surface minimale de la plaque : 1,5 % de l'image
-    const RAPPORT_MIN = 1.5;              // proportions acceptées (2:1 vu en perspective)
-    const RAPPORT_MAX = 2.7;
+    const RAPPORT_MIN = 1.4;              // proportions acceptées (2:1 vu en perspective)
+    const RAPPORT_MAX = 3.2;
+    const MAINTIEN = 8;                   // images pendant lesquelles on garde la dernière détection
     const LISSAGE = 0.5;                  // 0 = aucun lissage, proche de 1 = très lissé
 
     const parametres = new URLSearchParams(location.search);
     const modeDebug = parametres.get('debug') === '1';
     const seuilBas = Number(parametres.get('seuil')) || 50;
+    const vueDebug = parametres.get('vue') || 'bords';  // bords, couleur ou lumiere
 
     const video = document.getElementById('video');
     const calque = document.getElementById('calque');
@@ -98,6 +100,8 @@
     let imagesParSeconde = 0;
     let dureeCalcul = 0;
     let dernierRapport = 0;
+    let derniereMethode = '';
+    let imagesSansDetection = 0;
 
     // ---------- Chargement d'OpenCV ----------
 
@@ -184,70 +188,138 @@
       ];
     }
 
+    // Angle (en degrés) au point b, formé par a et c
+    function angle(a, b, c) {
+      const v1 = { x: a.x - b.x, y: a.y - b.y };
+      const v2 = { x: c.x - b.x, y: c.y - b.y };
+      const cos = (v1.x * v2.x + v1.y * v2.y) / (Math.hypot(v1.x, v1.y) * Math.hypot(v2.x, v2.y));
+      return Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+    }
+
+    // Cherche un quadrilatère à partir d'un contour : enveloppe convexe,
+    // puis simplification de plus en plus forte jusqu'à obtenir 4 coins.
+    function quadrilatere(contour) {
+      const enveloppe = new cv.Mat();
+      cv.convexHull(contour, enveloppe, false, true);
+      const perimetre = cv.arcLength(enveloppe, true);
+      let points = null;
+      for (const tolerance of [0.01, 0.02, 0.03, 0.05, 0.08]) {
+        const approx = new cv.Mat();
+        cv.approxPolyDP(enveloppe, approx, tolerance * perimetre, true);
+        if (approx.rows === 4) {
+          points = [];
+          for (let j = 0; j < 4; j++) points.push({ x: approx.data32S[j * 2], y: approx.data32S[j * 2 + 1] });
+        }
+        approx.delete();
+        if (points || approx.rows < 4) break;
+      }
+      enveloppe.delete();
+      return points;
+    }
+
+    // Évalue un contour : renvoie un candidat ou null
+    function evaluer(contour, surfaceImage) {
+      const surface = cv.contourArea(contour);
+      if (surface < surfaceImage * SURFACE_MIN || surface > surfaceImage * 0.9) return null;
+
+      const points = quadrilatere(contour);
+      if (!points) return null;
+
+      const marge = 3;
+      if (points.some(p => p.x <= marge || p.y <= marge || p.x >= analyse.width - marge || p.y >= analyse.height - marge)) {
+        return null;
+      }
+
+      const [hg, hd, bd, bg] = ordonnerCoins(points);
+      if (new Set([hg, hd, bd, bg]).size < 4) return null;
+
+      // Angles plausibles pour un rectangle vu en perspective
+      const angles = [angle(bg, hg, hd), angle(hg, hd, bd), angle(hd, bd, bg), angle(bd, bg, hg)];
+      if (angles.some(a => a < 50 || a > 130)) return null;
+
+      // Le contour doit remplir presque tout le quadrilatère (forme bien rectangulaire)
+      const surfaceQuad = Math.abs(
+        (hg.x * hd.y - hd.x * hg.y) + (hd.x * bd.y - bd.x * hd.y) +
+        (bd.x * bg.y - bg.x * bd.y) + (bg.x * hg.y - hg.x * bg.y)) / 2;
+      if (surfaceQuad <= 0 || surface / surfaceQuad < 0.8) return null;
+
+      let rapport = (distance(hg, hd) + distance(bg, bd)) / (distance(hg, bg) + distance(hd, bd));
+      if (rapport < 1) rapport = 1 / rapport;
+      if (rapport < RAPPORT_MIN || rapport > RAPPORT_MAX) return null;
+
+      // Score : grande surface et proportions proches de 2
+      const score = surfaceQuad * (1 - Math.min(Math.abs(rapport - 2), 1) * 0.5);
+      return { coins: [hg, hd, bd, bg], surface: surfaceQuad, rapport, score };
+    }
+
+    // Parcourt les contours d'une image binaire et garde le meilleur candidat
+    function chercher(binaire, mode, methode, meilleur, surfaceImage) {
+      const contours = new cv.MatVector();
+      const hierarchie = new cv.Mat();
+      cv.findContours(binaire, contours, hierarchie, mode, cv.CHAIN_APPROX_SIMPLE);
+      for (let i = 0; i < contours.size(); i++) {
+        const contour = contours.get(i);
+        const candidat = evaluer(contour, surfaceImage);
+        if (candidat && (!meilleur || candidat.score > meilleur.score)) {
+          candidat.methode = methode;
+          meilleur = candidat;
+        }
+        contour.delete();
+      }
+      contours.delete();
+      hierarchie.delete();
+      return meilleur;
+    }
+
     function detecter() {
       ctxAnalyse.drawImage(video, 0, 0, analyse.width, analyse.height);
 
       const image = cv.imread(analyse);
+      const rgb = new cv.Mat();
       const gris = new cv.Mat();
-      const contours = new cv.MatVector();
-      const hierarchie = new cv.Mat();
+      const travail = new cv.Mat();
+      const hsv = new cv.Mat();
+      const canaux = new cv.MatVector();
+      const noyau = cv.Mat.ones(3, 3, cv.CV_8U);
+      const surfaceImage = analyse.width * analyse.height;
       let meilleur = null;
 
       try {
-        cv.cvtColor(image, gris, cv.COLOR_RGBA2GRAY);
+        cv.cvtColor(image, rgb, cv.COLOR_RGBA2RGB);
+        cv.cvtColor(rgb, gris, cv.COLOR_RGB2GRAY);
         cv.GaussianBlur(gris, gris, new cv.Size(5, 5), 0);
-        cv.Canny(gris, gris, seuilBas, seuilBas * 3);
-        const noyau = cv.Mat.ones(3, 3, cv.CV_8U);
-        cv.dilate(gris, gris, noyau);
-        noyau.delete();
 
-        if (modeDebug) cv.imshow(bords, gris);
+        // Méthode 1 : les bords (contraste de luminosité net)
+        cv.Canny(gris, travail, seuilBas, seuilBas * 3);
+        cv.dilate(travail, travail, noyau);
+        if (modeDebug && vueDebug === 'bords') cv.imshow(bords, travail);
+        meilleur = chercher(travail, cv.RETR_LIST, 'bords', meilleur, surfaceImage);
 
-        cv.findContours(gris, contours, hierarchie, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
+        // Méthode 2 : la couleur (plaque colorée sur mur neutre)
+        cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+        cv.split(hsv, canaux);
+        const saturation = canaux.get(1);
+        cv.GaussianBlur(saturation, saturation, new cv.Size(5, 5), 0);
+        cv.threshold(saturation, travail, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        cv.morphologyEx(travail, travail, cv.MORPH_CLOSE, noyau);
+        if (modeDebug && vueDebug === 'couleur') cv.imshow(bords, travail);
+        meilleur = chercher(travail, cv.RETR_EXTERNAL, 'couleur', meilleur, surfaceImage);
+        saturation.delete();
 
-        const surfaceImage = analyse.width * analyse.height;
-        const marge = 3;
-
-        for (let i = 0; i < contours.size(); i++) {
-          const contour = contours.get(i);
-          const surface = cv.contourArea(contour);
-          if (surface < surfaceImage * SURFACE_MIN) { contour.delete(); continue; }
-
-          const approx = new cv.Mat();
-          cv.approxPolyDP(contour, approx, 0.02 * cv.arcLength(contour, true), true);
-
-          if (approx.rows === 4 && cv.isContourConvex(approx)) {
-            const points = [];
-            for (let j = 0; j < 4; j++) {
-              points.push({ x: approx.data32S[j * 2], y: approx.data32S[j * 2 + 1] });
-            }
-
-            // On écarte les quadrilatères coupés par le bord de l'image
-            const touche = points.some(p =>
-              p.x <= marge || p.y <= marge || p.x >= analyse.width - marge || p.y >= analyse.height - marge);
-
-            if (!touche) {
-              const [hg, hd, bd, bg] = ordonnerCoins(points);
-              const longueurs = distance(hg, hd) + distance(bg, bd);
-              const hauteurs = distance(hg, bg) + distance(hd, bd);
-              let rapport = longueurs / hauteurs;
-              if (rapport < 1) rapport = 1 / rapport;
-
-              if (rapport >= RAPPORT_MIN && rapport <= RAPPORT_MAX) {
-                if (!meilleur || surface > meilleur.surface) {
-                  meilleur = { coins: [hg, hd, bd, bg], surface, rapport };
-                }
-              }
-            }
-          }
-          approx.delete();
-          contour.delete();
-        }
+        // Méthode 3 : la luminosité (plaque plus claire ou plus sombre que le mur)
+        cv.threshold(gris, travail, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+        if (modeDebug && vueDebug === 'lumiere') cv.imshow(bords, travail);
+        meilleur = chercher(travail, cv.RETR_EXTERNAL, 'lumière', meilleur, surfaceImage);
+        cv.bitwise_not(travail, travail);
+        meilleur = chercher(travail, cv.RETR_EXTERNAL, 'lumière', meilleur, surfaceImage);
       } finally {
         image.delete();
+        rgb.delete();
         gris.delete();
-        contours.delete();
-        hierarchie.delete();
+        travail.delete();
+        hsv.delete();
+        canaux.delete();
+        noyau.delete();
       }
 
       return meilleur;
@@ -298,7 +370,9 @@
       if (resultat) {
         coinsLisses = lisser(resultat.coins);
         dernierRapport = resultat.rapport;
-      } else {
+        derniereMethode = resultat.methode;
+        imagesSansDetection = 0;
+      } else if (++imagesSansDetection > MAINTIEN) {
         coinsLisses = null;
       }
       dessiner(coinsLisses);
@@ -317,7 +391,7 @@
       const taux = Math.round(historique.reduce((a, b) => a + b, 0) / historique.length * 100);
       mesures.textContent =
         'Détection : ' + taux + ' %  ·  ' + imagesParSeconde + ' images/s  ·  calcul ' +
-        Math.round(dureeCalcul) + ' ms' + (resultat ? '  ·  proportions ' + dernierRapport.toFixed(2) : '');
+        Math.round(dureeCalcul) + ' ms' + (resultat ? '  ·  ' + derniereMethode + '  ·  proportions ' + dernierRapport.toFixed(2) : '');
 
       requestAnimationFrame(boucle);
     }
